@@ -124,6 +124,16 @@ struct SetupState {
     croc_avail: String,    // newer croc version found by the last check
     croc_busy: bool,       // a croc check or update is running
     croc_status: String,   // message from the last croc check/update, shown on the System page
+    shortcut: String,      // Start menu shortcut status, shown on the System page
+}
+
+fn shortcut_message(r: Result<bool, String>) -> String {
+    match r {
+        Ok(true) => "Added ✔ (search \"Croc\" in Start)".into(),
+        Ok(false) if setup::start_menu_shortcut_path().is_some_and(|p| p.exists()) => "In the Start menu ✔".into(),
+        Ok(false) => "Not added".into(),
+        Err(e) => e,
+    }
 }
 
 /// Looks for a newer app without installing anything.
@@ -327,7 +337,9 @@ impl App {
 
 fn ensure_croc(setup: Arc<Mutex<SetupState>>, ctx: egui::Context) {
     std::thread::spawn(move || {
-        let _ = setup::ensure_start_menu_shortcut(); // best effort: the app works without it
+        setup::cleanup_stale_downloads();
+        let r = setup::ensure_start_menu_shortcut(false);
+        setup.lock().unwrap().shortcut = shortcut_message(r);
         if let Some(v) = setup::croc_version() {
             setup.lock().unwrap().croc_ver = v;
         } else {
@@ -368,10 +380,11 @@ fn run_croc(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            prog.lock().unwrap().status = Status::Failed(format!("Couldn't start croc ({e}). Press Update to download it."));
+            prog.lock().unwrap().status = Status::Failed(format!("Couldn't start croc ({e}). Open System to install it."));
             return;
         }
     };
+    setup::attach(&child); // closing the app ends this transfer instead of leaving croc running unseen
     let out = child.stdout.take().unwrap();
     let err = child.stderr.take().unwrap();
     *slot.lock().unwrap() = Some(child);
@@ -960,7 +973,7 @@ impl App {
     fn system_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let s = self.setup.lock().unwrap();
         let (ver, avail, busy, status, problem) = (s.croc_ver.clone(), s.croc_avail.clone(), s.croc_busy, s.croc_status.clone(), s.croc.clone());
-        let (app_msg, app_busy) = (s.update.clone(), s.busy);
+        let (app_msg, app_busy, shortcut) = (s.update.clone(), s.busy, s.shortcut.clone());
         drop(s);
 
         section(ui, "croc");
@@ -1005,6 +1018,16 @@ impl App {
                 ui.end_row();
                 ui.weak("Updates");
                 ui.label(if app_busy { "Checking…".into() } else if app_msg.is_empty() { "not checked yet".into() } else { app_msg });
+                ui.end_row();
+                ui.weak("Start menu");
+                ui.horizontal(|ui| {
+                    let in_menu = setup::start_menu_shortcut_path().is_some_and(|p| p.exists());
+                    let text = if !shortcut.is_empty() { shortcut.clone() } else if in_menu { "In the Start menu ✔".into() } else { "Not added".into() };
+                    ui.label(egui::RichText::new(text).color(if in_menu { GOOD } else { MUTED }));
+                    if ui.small_button(if in_menu { "Fix shortcut" } else { "Add to Start menu" }).on_hover_text("Lets you find Croc Transfer by searching in Start").clicked() {
+                        self.setup.lock().unwrap().shortcut = shortcut_message(setup::ensure_start_menu_shortcut(true));
+                    }
+                });
                 ui.end_row();
             });
             ui.add_space(6.0);

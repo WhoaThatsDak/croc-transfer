@@ -27,7 +27,7 @@ pub fn croc_path() -> PathBuf {
 
 /// "11.6.0" from `croc version 11.6.0` (older builds print `v10.x`); None when croc won't run.
 pub fn croc_version() -> Option<String> {
-    let o = quiet(Command::new(croc_path()).arg("--version")).output().ok()?;
+    let o = run(Command::new(croc_path()).arg("--version")).ok()?;
     if !o.status.success() {
         return None;
     }
@@ -51,7 +51,7 @@ pub fn sys_tool(name: &str) -> PathBuf {
 const CURL: [&str; 12] = ["-sSfL", "--connect-timeout", "15", "--speed-limit", "1024", "--speed-time", "20", "--retry", "2", "-H", "User-Agent: croc-transfer", "--compressed"];
 
 fn curl(args: &[&std::ffi::OsStr]) -> Result<Vec<u8>, String> {
-    let out = quiet(Command::new(sys_tool("curl")).args(CURL).args(args)).output().map_err(|e| format!("couldn't run curl: {e}"))?;
+    let out = run(Command::new(sys_tool("curl")).args(CURL).args(args)).map_err(|e| format!("couldn't run curl: {e}"))?;
     if out.status.success() { Ok(out.stdout) } else { Err(format!("download failed: {}", String::from_utf8_lossy(&out.stderr).trim())) }
 }
 
@@ -134,7 +134,7 @@ pub fn update_croc() -> Result<Option<String>, String> {
         return Err(e);
     }
     verify(&zip, &expected)?;
-    let ok = quiet(Command::new(sys_tool("tar")).arg("-xf").arg(&zip).arg("-C").arg(&dir)).status().map(|s| s.success()).unwrap_or(false);
+    let ok = run(Command::new(sys_tool("tar")).arg("-xf").arg(&zip).arg("-C").arg(&dir)).is_ok_and(|o| o.status.success());
     let _ = std::fs::remove_file(&zip);
     // unpacking fails if croc.exe is busy with a transfer right now
     if ok && croc_version().is_some() { Ok(Some(tag)) } else { Err("croc downloaded but couldn't be unpacked (is a transfer still running?)".into()) }
@@ -170,7 +170,7 @@ pub fn update_app() -> Result<Option<String>, String> {
 
 /// SHA-256 of a file as lowercase hex, using certutil (built into Windows).
 fn sha256(path: &std::path::Path) -> Result<String, String> {
-    let out = quiet(Command::new(sys_tool("certutil")).arg("-hashfile").arg(path).arg("SHA256")).output().map_err(|e| format!("couldn't run certutil: {e}"))?;
+    let out = run(Command::new(sys_tool("certutil")).arg("-hashfile").arg(path).arg("SHA256")).map_err(|e| format!("couldn't run certutil: {e}"))?;
     // older Windows prints the hash with spaces between bytes
     String::from_utf8_lossy(&out.stdout)
         .lines()
@@ -204,41 +204,126 @@ pub fn expected_hash(text: &str, name: &str) -> Option<String> {
     })
 }
 
+pub fn start_menu_shortcut_path() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("APPDATA")?).join(r"Microsoft\Windows\Start Menu\Programs\Croc Transfer.lnk"))
+}
+
 /// Puts a "Croc Transfer" shortcut in the Start menu pointing at this exe, so Windows search and
-/// "Recently added" find it. Rewritten only when the exe has moved. Ok(true) when it was (re)made.
-pub fn ensure_start_menu_shortcut() -> Result<bool, String> {
+/// "Recently added" find it. Rewritten when it's missing, when the exe has moved, or when `force` is set.
+/// Ok(true) when it was (re)made.
+pub fn ensure_start_menu_shortcut(force: bool) -> Result<bool, String> {
     if !cfg!(windows) {
         return Ok(false);
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let appdata = std::env::var_os("APPDATA").ok_or("no APPDATA folder")?;
-    let lnk = PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs\Croc Transfer.lnk");
+    let lnk = start_menu_shortcut_path().ok_or("no APPDATA folder")?;
     let marker = bin_dir().with_file_name("shortcut.txt");
     let exe_s = exe.to_string_lossy().into_owned();
-    if lnk.exists() && std::fs::read_to_string(&marker).ok().as_deref() == Some(exe_s.as_str()) {
+    if !force && lnk.exists() && std::fs::read_to_string(&marker).ok().as_deref() == Some(exe_s.as_str()) {
         return Ok(false);
     }
-    // paths travel as environment variables so quotes or spaces in them can't break the script
-    let script = "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:CT_LNK); $s.TargetPath=$env:CT_EXE; \
-                  $s.WorkingDirectory=$env:CT_DIR; $s.Description='Send and receive files with croc'; $s.Save()";
-    let ok = quiet(Command::new(sys_tool("WindowsPowerShell\\v1.0\\powershell")).args(["-NoProfile", "-NonInteractive", "-Command", script]))
-        .env("CT_LNK", &lnk)
-        .env("CT_EXE", &exe)
-        .env("CT_DIR", exe.parent().unwrap_or(&exe))
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !ok || !lnk.exists() {
-        return Err("couldn't add the Start menu shortcut".into());
-    }
+    write_shortcut(&lnk, &exe)?;
     let _ = std::fs::create_dir_all(marker.parent().unwrap());
     let _ = std::fs::write(&marker, exe_s);
     Ok(true)
 }
 
+/// Writes a .lnk with Windows' own shell API (no PowerShell, which antivirus or policies may block).
+#[cfg(windows)]
+fn write_shortcut(lnk: &std::path::Path, exe: &std::path::Path) -> Result<(), String> {
+    use windows::core::{Interface, HSTRING};
+    use windows::Win32::System::Com::*;
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    let err = |e: windows::core::Error| format!("couldn't add the Start menu shortcut: {}", e.message());
+    if let Some(dir) = lnk.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); // fine if this thread already has COM
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).map_err(err)?;
+        link.SetPath(&HSTRING::from(exe.as_os_str())).map_err(err)?;
+        link.SetWorkingDirectory(&HSTRING::from(exe.parent().unwrap_or(exe).as_os_str())).map_err(err)?;
+        link.SetDescription(&HSTRING::from("Send and receive files with croc")).map_err(err)?;
+        link.SetIconLocation(&HSTRING::from(exe.as_os_str()), 0).map_err(err)?;
+        link.cast::<IPersistFile>().map_err(err)?.Save(&HSTRING::from(lnk.as_os_str()), true).map_err(err)?;
+    }
+    if lnk.exists() { Ok(()) } else { Err("couldn't add the Start menu shortcut".into()) }
+}
+
+#[cfg(not(windows))]
+fn write_shortcut(_lnk: &std::path::Path, _exe: &std::path::Path) -> Result<(), String> {
+    Ok(())
+}
+
 pub fn cleanup_old() {
     if let Ok(exe) = std::env::current_exe() {
         let _ = std::fs::remove_file(exe.with_extension("old"));
+    }
+}
+
+/// Ties a helper (curl, croc, tar, certutil, powershell) to the app: it goes into a Windows job object
+/// that Windows ends when the app exits, crashes or is killed, so nothing keeps downloading in the background.
+/// Only helpers go in; browsers, Explorer windows and a restarted app are never attached and stay open.
+#[cfg(windows)]
+pub fn attach(child: &std::process::Child) {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::*;
+    static JOB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let job = *JOB.get_or_init(|| unsafe {
+        let Ok(job) = CreateJobObjectW(None, None) else { return 0 };
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let size = std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
+        if SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info as *const _ as *const std::ffi::c_void, size).is_err() {
+            return 0;
+        }
+        // never closed on purpose: Windows closes it when the app exits, and that ends the helpers
+        job.0 as usize
+    });
+    if job != 0 {
+        unsafe {
+            let _ = AssignProcessToJobObject(HANDLE(job as *mut _), HANDLE(child.as_raw_handle()));
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn attach(_child: &std::process::Child) {} // shortcut: helpers outlive a crash elsewhere, add process groups if this ships there
+
+/// Runs a helper to the end, tied to the app (see `attach`), and collects its output.
+fn run(cmd: &mut Command) -> std::io::Result<std::process::Output> {
+    use std::process::Stdio;
+    let child = quiet(cmd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    attach(&child);
+    child.wait_with_output()
+}
+
+/// Clears what older versions or a crash left behind: stuck downloads of ours whose app is gone,
+/// and half-finished download files more than 10 minutes old.
+pub fn cleanup_stale_downloads() {
+    #[cfg(windows)]
+    {
+        // only curl processes downloading into our folder whose parent (an old copy of the app) no longer runs
+        let script = "$all = Get-CimInstance Win32_Process; $ids = $all.ProcessId; \
+                      $all | Where-Object { $_.Name -eq 'curl.exe' -and $_.CommandLine -like '*CrocTransfer*' -and $ids -notcontains $_.ParentProcessId } | \
+                      ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }";
+        let _ = run(Command::new(sys_tool("WindowsPowerShell\\v1.0\\powershell")).args(["-NoProfile", "-NonInteractive", "-Command", script]));
+    }
+    let stale = |p: &std::path::Path| {
+        std::fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() > 600)
+    };
+    let mut leftovers = vec![bin_dir().join("croc.zip")]; // the fixed name older versions used
+    if let Ok(rd) = std::fs::read_dir(bin_dir()) {
+        leftovers.extend(rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "part")));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        leftovers.push(exe.with_extension("new"));
+    }
+    for p in leftovers {
+        if stale(&p) {
+            let _ = std::fs::remove_file(&p);
+        }
     }
 }
 
@@ -251,6 +336,32 @@ mod tests {
         assert_eq!(json_str(body, "tag_name").as_deref(), Some("v1.2.0"));
         assert_eq!(asset_urls(body), vec!["https://x/a.zip", "https://x/croc-transfer.exe"]);
         assert!(newer("v1.10.0", "1.9.3") && !newer("v0.1.0", "0.1.0"));
+    }
+
+    // Prints two process ids, then exits: the first (an attached helper) must be gone afterwards, the second (not attached) must survive.
+    // Run: cargo test job_ends_helpers -- --ignored --nocapture, then look the ids up with tasklist.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn job_ends_helpers() {
+        let ping = |n: &str| Command::new(sys_tool("PING")).args(["-n", n, "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let helper = ping("30");
+        attach(&helper);
+        let kept = ping("8");
+        println!("HELPER={} KEPT={}", helper.id(), kept.id());
+    }
+    #[cfg(windows)]
+    #[test]
+    fn writes_shortcut() {
+        let lnk = std::env::temp_dir().join("croc-transfer-test.lnk");
+        let _ = std::fs::remove_file(&lnk);
+        let exe = std::env::current_exe().unwrap();
+        write_shortcut(&lnk, &exe).unwrap();
+        // the .lnk stores the target's file name in UTF-16
+        let bytes = std::fs::read(&lnk).unwrap();
+        let name: Vec<u8> = exe.file_name().unwrap().to_string_lossy().encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
+        assert!(bytes.windows(name.len()).any(|w| w == name.as_slice()));
+        let _ = std::fs::remove_file(&lnk);
     }
 
     // talks to GitHub: cargo test -- --ignored
