@@ -7,23 +7,39 @@ A simple desktop app for sending and receiving files with [croc](https://github.
 - **Dashboard**: shows what's moving, what came in and what went out.
 - **Sets itself up**: if croc isn't installed, the app downloads it automatically. The **Update** button gets the newest version of the app and of croc.
 
-## Download (Windows)
+## Install (Windows)
 
-**Easiest:** download `croc-transfer.exe` from the [latest release](https://github.com/WhoaThatsDak/croc-transfer/releases/latest) and double-click it.
+### Option 1: download it
 
-**One command:** open Command Prompt and paste this. It downloads the app to your Downloads folder and starts it:
+Download `croc-transfer.exe` from the [latest release](https://github.com/WhoaThatsDak/croc-transfer/releases/latest) and double-click it.
+
+### Option 2: one command
+
+Press **Win + R**, type `cmd`, press **Enter**, then paste this line and press **Enter**:
 
 ```bat
-curl -L -o "%USERPROFILE%\Downloads\croc-transfer.exe" https://github.com/WhoaThatsDak/croc-transfer/releases/latest/download/croc-transfer.exe && start "" "%USERPROFILE%\Downloads\croc-transfer.exe"
+mkdir "%LOCALAPPDATA%\CrocTransfer" 2>nul & curl -L -o "%LOCALAPPDATA%\CrocTransfer\croc-transfer.exe" https://github.com/WhoaThatsDak/croc-transfer/releases/latest/download/croc-transfer.exe && start "" "%LOCALAPPDATA%\CrocTransfer\croc-transfer.exe"
 ```
 
+If you use PowerShell instead, paste this:
+
+```powershell
+$d="$env:LOCALAPPDATA\CrocTransfer"; mkdir $d -Force | Out-Null; irm https://github.com/WhoaThatsDak/croc-transfer/releases/latest/download/croc-transfer.exe -OutFile "$d\croc-transfer.exe"; start "$d\croc-transfer.exe"
+```
+
+Either command puts the app in `%LOCALAPPDATA%\CrocTransfer` and opens it. You don't need anything else: if croc isn't installed, the app downloads it the first time it starts. To open the app again later, run the same command or double-click `croc-transfer.exe` in that folder.
+
 Windows SmartScreen may warn you the first time because the app isn't code-signed. Click **More info → Run anyway**.
+
+### Updating
+
+Press **Update** at the bottom left of the app. It gets the newest version of the app and of croc. Restart the app when it asks.
 
 ## How to use it
 
 1. The sender opens **Send**, picks a file or folder, and gets a code such as `4821-maple-river-comet`.
 2. The sender gives that code to the receiver.
-3. The receiver opens **Receive**, pastes the code and presses **Receive**.
+3. The receiver opens **Receive**, pastes the code and presses **Receive**. Croc links (`https://getcroc.com/?code=...`) and croc commands (`croc 1234-...`) work too.
 
 ## Build it yourself
 
