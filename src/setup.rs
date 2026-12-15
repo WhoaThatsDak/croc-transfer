@@ -81,11 +81,15 @@ pub fn update_croc() -> Result<Option<String>, String> {
         return Ok(None);
     }
     let want = if cfg!(target_arch = "aarch64") { "_Windows-ARM64.zip" } else { "_Windows-64bit.zip" };
-    let url = asset_urls(&body).into_iter().find(|u| u.ends_with(want)).ok_or("no croc download for this computer")?;
+    let urls = asset_urls(&body);
+    let url = urls.iter().find(|u| u.ends_with(want)).ok_or("no croc download for this computer")?;
+    let sums_url = urls.iter().find(|u| u.ends_with("_checksums.txt")).ok_or("croc's release has no checksums, so it wasn't installed")?;
+    let expected = expected_hash(&http_get(sums_url)?, url.rsplit('/').next().unwrap_or("")).ok_or("croc's checksum list doesn't mention this download")?;
     let dir = bin_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let zip = dir.join("croc.zip");
-    download(&url, &zip)?;
+    download(url, &zip)?;
+    verify(&zip, &expected)?;
     let ok = quiet(Command::new("tar").arg("-xf").arg(&zip).arg("-C").arg(&dir)).status().map(|s| s.success()).unwrap_or(false);
     let _ = std::fs::remove_file(&zip);
     // unpacking fails if croc.exe is busy with a transfer right now
@@ -99,10 +103,14 @@ pub fn update_app() -> Result<Option<String>, String> {
     if !newer(&tag, env!("CARGO_PKG_VERSION")) {
         return Ok(None);
     }
-    let url = asset_urls(&body).into_iter().find(|u| u.ends_with(".exe")).ok_or("the new release has no Windows download")?;
+    let urls = asset_urls(&body);
+    let url = urls.iter().find(|u| u.ends_with("/croc-transfer.exe")).ok_or("the new release has no Windows download")?;
+    let sum_url = urls.iter().find(|u| u.ends_with("/croc-transfer.exe.sha256")).ok_or("the new release has no SHA-256 checksum, so it wasn't installed")?;
+    let expected = expected_hash(&http_get(sum_url)?, "croc-transfer.exe").ok_or("couldn't read the release's SHA-256 checksum")?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let new = exe.with_extension("new");
-    download(&url, &new)?;
+    download(url, &new)?;
+    verify(&new, &expected)?;
     // Windows lets a running program be renamed but not overwritten.
     let old = exe.with_extension("old");
     let _ = std::fs::remove_file(&old);
@@ -112,6 +120,42 @@ pub fn update_app() -> Result<Option<String>, String> {
         return Err(e.to_string());
     }
     Ok(Some(tag))
+}
+
+/// SHA-256 of a file as lowercase hex, using certutil (built into Windows).
+fn sha256(path: &std::path::Path) -> Result<String, String> {
+    let out = quiet(Command::new("certutil").arg("-hashfile").arg(path).arg("SHA256")).output().map_err(|e| format!("couldn't run certutil: {e}"))?;
+    // older Windows prints the hash with spaces between bytes
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| l.replace(' ', "").to_lowercase())
+        .find(|l| l.len() == 64 && l.chars().all(|c| c.is_ascii_hexdigit()))
+        .ok_or_else(|| "couldn't compute the download's checksum".into())
+}
+
+fn verify_sha256(path: &std::path::Path, expected: &str) -> Result<(), String> {
+    let got = sha256(path)?;
+    if got.eq_ignore_ascii_case(expected.trim()) { Ok(()) } else { Err("the download's SHA-256 checksum doesn't match, so it was thrown away".into()) }
+}
+
+/// Checks a download and deletes it when it doesn't match.
+fn verify(path: &std::path::Path, expected: &str) -> Result<(), String> {
+    let r = verify_sha256(path, expected);
+    if r.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    r
+}
+
+/// The hash for `name` in a checksum file: `<sha256>  <name>` lines (sha256sum style, `*name` too),
+/// or a file holding just the hash.
+pub fn expected_hash(text: &str, name: &str) -> Option<String> {
+    let is_hash = |s: &str| s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit());
+    text.lines().find_map(|l| {
+        let mut t = l.split_whitespace();
+        let (h, n) = (t.next()?, t.next());
+        (is_hash(h) && n.is_none_or(|n| n.trim_start_matches('*') == name)).then(|| h.to_lowercase())
+    })
 }
 
 pub fn cleanup_old() {
@@ -129,5 +173,20 @@ mod tests {
         assert_eq!(json_str(body, "tag_name").as_deref(), Some("v1.2.0"));
         assert_eq!(asset_urls(body), vec!["https://x/a.zip", "https://x/croc-transfer.exe"]);
         assert!(newer("v1.10.0", "1.9.3") && !newer("v0.1.0", "0.1.0"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn checks_sha256() {
+        let p = std::env::temp_dir().join("croc-transfer-sha-test.txt");
+        std::fs::write(&p, "abc").unwrap();
+        assert!(verify_sha256(&p, "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD").is_ok());
+        assert!(verify_sha256(&p, &"0".repeat(64)).is_err());
+        let h = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(expected_hash(&format!("{}  other.zip\n{h}  croc_Windows-64bit.zip\n", "1".repeat(64)), "croc_Windows-64bit.zip").as_deref(), Some(h));
+        assert_eq!(expected_hash(&format!("{}\n", h.to_uppercase()), "croc-transfer.exe").as_deref(), Some(h));
+        assert_eq!(expected_hash(&format!("{h} *croc-transfer.exe"), "croc-transfer.exe").as_deref(), Some(h));
+        assert!(expected_hash("nothing here", "x").is_none());
+        let _ = std::fs::remove_file(&p);
     }
 }

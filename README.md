@@ -31,6 +31,24 @@ Either command puts the app in `%LOCALAPPDATA%\CrocTransfer` and opens it. You d
 
 Windows SmartScreen may warn you the first time because the app isn't code-signed. Click **More info → Run anyway**.
 
+### Check the download (SHA-256)
+
+Each release lists the SHA-256 checksum of `croc-transfer.exe` in its notes and in the `croc-transfer.exe.sha256` file next to the download. To check your copy, run this in Command Prompt from the folder the file is in:
+
+```bat
+certutil -hashfile croc-transfer.exe SHA256
+```
+
+Or in PowerShell:
+
+```powershell
+(Get-FileHash croc-transfer.exe -Algorithm SHA256).Hash
+```
+
+The long code it prints must match the one on the release page (upper or lower case doesn't matter). If it doesn't match, delete the file and download it again.
+
+The **Update** button checks this for you: it won't install an app or croc download whose SHA-256 doesn't match the checksum published with it.
+
 ### Updating
 
 Press **Update** at the bottom left of the app. It gets the newest version of the app and of croc. Restart the app when it asks.
@@ -52,6 +70,8 @@ cargo build --release
 ```
 
 The app ends up in `target\release\croc-transfer.exe`.
+
+To publish a new version (maintainers only), bump `version` in `Cargo.toml` and run `release.cmd`. It builds the app, writes `croc-transfer.exe.sha256`, and uploads both to a GitHub release. It needs the [GitHub CLI](https://cli.github.com) signed in with `gh auth login`.
 
 ## Community
 
