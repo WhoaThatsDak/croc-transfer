@@ -34,21 +34,38 @@ pub fn croc_version() -> Option<String> {
     String::from_utf8_lossy(&o.stdout).split_whitespace().last().map(|s| s.trim_start_matches('v').to_string())
 }
 
-fn http_get(url: &str) -> Result<String, String> {
-    let out = quiet(Command::new("curl").args(["-sSfL", "-H", "User-Agent: croc-transfer", url]))
-        .output()
-        .map_err(|e| format!("couldn't run curl: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("download failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+/// Windows' own copy of a tool (System32), so a different curl/tar earlier on PATH (e.g. Git's) can't be picked up.
+pub fn sys_tool(name: &str) -> PathBuf {
+    if cfg!(windows) {
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            let p = PathBuf::from(root).join("System32").join(format!("{name}.exe"));
+            if p.exists() {
+                return p;
+            }
+        }
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    PathBuf::from(name)
+}
+
+// A stalled connection gives up instead of hanging forever: under 1 KB/s for 20 s aborts, and it retries twice.
+const CURL: [&str; 12] = ["-sSfL", "--connect-timeout", "15", "--speed-limit", "1024", "--speed-time", "20", "--retry", "2", "-H", "User-Agent: croc-transfer", "--compressed"];
+
+fn curl(args: &[&std::ffi::OsStr]) -> Result<Vec<u8>, String> {
+    let out = quiet(Command::new(sys_tool("curl")).args(CURL).args(args)).output().map_err(|e| format!("couldn't run curl: {e}"))?;
+    if out.status.success() { Ok(out.stdout) } else { Err(format!("download failed: {}", String::from_utf8_lossy(&out.stderr).trim())) }
+}
+
+fn http_get(url: &str) -> Result<String, String> {
+    curl(&["--max-time".as_ref(), "30".as_ref(), url.as_ref()]).map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
 fn download(url: &str, dest: &std::path::Path) -> Result<(), String> {
-    let out = quiet(Command::new("curl").args(["-sSfL", "-H", "User-Agent: croc-transfer", "-o"]).arg(dest).arg(url))
-        .output()
-        .map_err(|e| format!("couldn't run curl: {e}"))?;
-    if out.status.success() { Ok(()) } else { Err(format!("download failed: {}", String::from_utf8_lossy(&out.stderr).trim())) }
+    curl(&["-o".as_ref(), dest.as_os_str(), url.as_ref()]).map(|_| ())
+}
+
+/// A file name of our own, so two copies of the app updating at once don't write the same file.
+fn temp_name(dir: &std::path::Path, base: &str) -> PathBuf {
+    dir.join(format!("{base}.{}.part", std::process::id()))
 }
 
 /// First string value after `"key"` in a JSON text. shortcut: no real JSON parser, fine for GitHub's release API.
@@ -67,6 +84,31 @@ pub fn newer(tag: &str, current: &str) -> bool {
     nums(tag) > nums(current)
 }
 
+fn latest(repo: &str) -> Result<(String, String), String> {
+    let body = http_get(&format!("https://api.github.com/repos/{repo}/releases/latest"))?;
+    let tag = json_str(&body, "tag_name").ok_or("no releases published yet")?;
+    Ok((tag, body))
+}
+
+/// Newer app version on GitHub, if any. Only looks, installs nothing.
+pub fn app_newer() -> Result<Option<String>, String> {
+    let (tag, _) = latest(REPO)?;
+    Ok(newer(&tag, env!("CARGO_PKG_VERSION")).then_some(tag))
+}
+
+/// Newer croc on GitHub (or any croc, when it's missing). Only looks, installs nothing.
+pub fn croc_newer() -> Result<Option<String>, String> {
+    let current = croc_version();
+    if !cfg!(windows) {
+        return Ok(None); // shortcut: croc updates are Windows only
+    }
+    let (tag, _) = latest("schollz/croc")?;
+    Ok(match current {
+        Some(v) if !newer(&tag, &v) => None,
+        _ => Some(tag),
+    })
+}
+
 /// Installs croc when it's missing, or replaces it when a newer release is out.
 /// Ok(Some(version)) when something was downloaded, Ok(None) when croc is already up to date.
 pub fn update_croc() -> Result<Option<String>, String> {
@@ -75,8 +117,7 @@ pub fn update_croc() -> Result<Option<String>, String> {
         // shortcut: auto-install is Windows only
         return if current.is_some() { Ok(None) } else { Err("croc is missing. Install it from https://github.com/schollz/croc".into()) };
     }
-    let body = http_get("https://api.github.com/repos/schollz/croc/releases/latest")?;
-    let tag = json_str(&body, "tag_name").ok_or("couldn't read croc's latest version")?;
+    let (tag, body) = latest("schollz/croc")?;
     if current.as_deref().is_some_and(|v| !newer(&tag, v)) {
         return Ok(None);
     }
@@ -87,10 +128,13 @@ pub fn update_croc() -> Result<Option<String>, String> {
     let expected = expected_hash(&http_get(sums_url)?, url.rsplit('/').next().unwrap_or("")).ok_or("croc's checksum list doesn't mention this download")?;
     let dir = bin_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let zip = dir.join("croc.zip");
-    download(url, &zip)?;
+    let zip = temp_name(&dir, "croc.zip");
+    if let Err(e) = download(url, &zip) {
+        let _ = std::fs::remove_file(&zip);
+        return Err(e);
+    }
     verify(&zip, &expected)?;
-    let ok = quiet(Command::new("tar").arg("-xf").arg(&zip).arg("-C").arg(&dir)).status().map(|s| s.success()).unwrap_or(false);
+    let ok = quiet(Command::new(sys_tool("tar")).arg("-xf").arg(&zip).arg("-C").arg(&dir)).status().map(|s| s.success()).unwrap_or(false);
     let _ = std::fs::remove_file(&zip);
     // unpacking fails if croc.exe is busy with a transfer right now
     if ok && croc_version().is_some() { Ok(Some(tag)) } else { Err("croc downloaded but couldn't be unpacked (is a transfer still running?)".into()) }
@@ -98,8 +142,7 @@ pub fn update_croc() -> Result<Option<String>, String> {
 
 /// Ok(Some(version)) when a new version was installed and needs a restart.
 pub fn update_app() -> Result<Option<String>, String> {
-    let body = http_get(&format!("https://api.github.com/repos/{REPO}/releases/latest"))?;
-    let tag = json_str(&body, "tag_name").ok_or("no releases published yet")?;
+    let (tag, body) = latest(REPO)?;
     if !newer(&tag, env!("CARGO_PKG_VERSION")) {
         return Ok(None);
     }
@@ -109,7 +152,10 @@ pub fn update_app() -> Result<Option<String>, String> {
     let expected = expected_hash(&http_get(sum_url)?, "croc-transfer.exe").ok_or("couldn't read the release's SHA-256 checksum")?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let new = exe.with_extension("new");
-    download(url, &new)?;
+    if let Err(e) = download(url, &new) {
+        let _ = std::fs::remove_file(&new);
+        return Err(e);
+    }
     verify(&new, &expected)?;
     // Windows lets a running program be renamed but not overwritten.
     let old = exe.with_extension("old");
@@ -124,7 +170,7 @@ pub fn update_app() -> Result<Option<String>, String> {
 
 /// SHA-256 of a file as lowercase hex, using certutil (built into Windows).
 fn sha256(path: &std::path::Path) -> Result<String, String> {
-    let out = quiet(Command::new("certutil").arg("-hashfile").arg(path).arg("SHA256")).output().map_err(|e| format!("couldn't run certutil: {e}"))?;
+    let out = quiet(Command::new(sys_tool("certutil")).arg("-hashfile").arg(path).arg("SHA256")).output().map_err(|e| format!("couldn't run certutil: {e}"))?;
     // older Windows prints the hash with spaces between bytes
     String::from_utf8_lossy(&out.stdout)
         .lines()
@@ -158,6 +204,38 @@ pub fn expected_hash(text: &str, name: &str) -> Option<String> {
     })
 }
 
+/// Puts a "Croc Transfer" shortcut in the Start menu pointing at this exe, so Windows search and
+/// "Recently added" find it. Rewritten only when the exe has moved. Ok(true) when it was (re)made.
+pub fn ensure_start_menu_shortcut() -> Result<bool, String> {
+    if !cfg!(windows) {
+        return Ok(false);
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let appdata = std::env::var_os("APPDATA").ok_or("no APPDATA folder")?;
+    let lnk = PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs\Croc Transfer.lnk");
+    let marker = bin_dir().with_file_name("shortcut.txt");
+    let exe_s = exe.to_string_lossy().into_owned();
+    if lnk.exists() && std::fs::read_to_string(&marker).ok().as_deref() == Some(exe_s.as_str()) {
+        return Ok(false);
+    }
+    // paths travel as environment variables so quotes or spaces in them can't break the script
+    let script = "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:CT_LNK); $s.TargetPath=$env:CT_EXE; \
+                  $s.WorkingDirectory=$env:CT_DIR; $s.Description='Send and receive files with croc'; $s.Save()";
+    let ok = quiet(Command::new(sys_tool("WindowsPowerShell\\v1.0\\powershell")).args(["-NoProfile", "-NonInteractive", "-Command", script]))
+        .env("CT_LNK", &lnk)
+        .env("CT_EXE", &exe)
+        .env("CT_DIR", exe.parent().unwrap_or(&exe))
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok || !lnk.exists() {
+        return Err("couldn't add the Start menu shortcut".into());
+    }
+    let _ = std::fs::create_dir_all(marker.parent().unwrap());
+    let _ = std::fs::write(&marker, exe_s);
+    Ok(true)
+}
+
 pub fn cleanup_old() {
     if let Ok(exe) = std::env::current_exe() {
         let _ = std::fs::remove_file(exe.with_extension("old"));
@@ -173,6 +251,16 @@ mod tests {
         assert_eq!(json_str(body, "tag_name").as_deref(), Some("v1.2.0"));
         assert_eq!(asset_urls(body), vec!["https://x/a.zip", "https://x/croc-transfer.exe"]);
         assert!(newer("v1.10.0", "1.9.3") && !newer("v0.1.0", "0.1.0"));
+    }
+
+    // talks to GitHub: cargo test -- --ignored
+    #[test]
+    #[ignore]
+    fn live_update_check() {
+        let t = std::time::Instant::now();
+        println!("app newer: {:?}", app_newer());
+        println!("croc newer: {:?} (have {:?})", croc_newer(), croc_version());
+        assert!(t.elapsed().as_secs() < 60);
     }
 
     #[cfg(windows)]

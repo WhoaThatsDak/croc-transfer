@@ -5,7 +5,7 @@ A simple desktop app for sending and receiving files with [croc](https://github.
 - **Receive**: type the code, choose a folder, and optionally choose a new name for the file. A progress bar shows the download, and every received file gets an "Open in File Explorer" button.
 - **Send**: pick one file, or pick a folder and browse it like Explorer (sort by date, name, size or type, with a list view or a covers view that shows video and photo thumbnails). Send the whole folder or just the items you tick.
 - **Dashboard**: shows what's moving, what came in and what went out.
-- **Sets itself up**: if croc isn't installed, the app downloads it automatically. The **Update** button gets the newest version of the app and of croc.
+- **Sets itself up**: if croc isn't installed, the app downloads it automatically. It checks for app updates at launch, and the **System** page keeps croc up to date.
 
 ## Install (Windows)
 
@@ -49,9 +49,14 @@ The long code it prints must match the one on the release page (upper or lower c
 
 The **Update** button checks this for you: it won't install an app or croc download whose SHA-256 doesn't match the checksum published with it.
 
+On its first launch the app adds **Croc Transfer** to your Start menu, so it shows up under *Recently added* and you can find it by typing "Croc" in Windows search. If you move the exe, the shortcut follows it the next time you open the app.
+
 ### Updating
 
-Press **Update** at the bottom left of the app. It gets the newest version of the app and of croc. Restart the app when it asks.
+The app checks for updates every time it starts.
+
+- **The app:** the card at the bottom left says **Up to date ✔**, or turns orange with **Update vX** when a new version is out. Click it, then restart when it asks.
+- **croc:** open the **System** page. It shows the installed and latest croc versions, and an **Update croc** button when a new one is out. The System entry in the sidebar gets a badge when croc has an update.
 
 ## How to use it
 

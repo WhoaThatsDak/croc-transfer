@@ -44,6 +44,7 @@ fn main() -> eframe::Result {
             match start.as_deref() {
                 Some("receive") => app.tab = Tab::Receive,
                 Some("send") => app.tab = Tab::Send,
+                Some("system") => app.tab = Tab::System,
                 _ => {}
             }
             Ok(Box::new(app))
@@ -58,6 +59,7 @@ enum Tab {
     Dashboard,
     Receive,
     Send,
+    System,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -117,6 +119,36 @@ struct SetupState {
     update: String,        // message from the last update check
     restart: bool,         // a new version is in place
     busy: bool,
+    app_avail: String,     // newer app version found by the last check
+    up_to_date: bool,      // the last check found no newer app
+    croc_avail: String,    // newer croc version found by the last check
+    croc_busy: bool,       // a croc check or update is running
+    croc_status: String,   // message from the last croc check/update, shown on the System page
+}
+
+/// Looks for a newer app without installing anything.
+fn check_app(setup: &Mutex<SetupState>) {
+    let app = setup::app_newer();
+    let mut s = setup.lock().unwrap();
+    s.app_avail = app.clone().ok().flatten().unwrap_or_default();
+    s.up_to_date = matches!(app, Ok(None));
+    s.update = match app {
+        Ok(None) => "Up to date.".into(),
+        Ok(Some(v)) => format!("Version {v} is available."),
+        Err(_) => "Couldn't check for updates (offline?).".into(),
+    };
+}
+
+/// Looks for a newer croc without installing anything.
+fn check_croc(setup: &Mutex<SetupState>) {
+    let croc = setup::croc_newer();
+    let mut s = setup.lock().unwrap();
+    s.croc_avail = croc.clone().ok().flatten().unwrap_or_default();
+    s.croc_status = match croc {
+        Ok(None) => "croc is up to date.".into(),
+        Ok(Some(v)) => format!("croc {v} is available."),
+        Err(_) => "Couldn't check for croc updates (offline?).".into(),
+    };
 }
 
 struct App {
@@ -172,9 +204,13 @@ impl App {
         .into();
         ctx.set_global_style(style);
         let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_default();
-        let setup = Arc::new(Mutex::new(SetupState::default()));
+        // busy until the launch check reports, so nothing flashes "not installed" in the meantime
+        let setup = Arc::new(Mutex::new(SetupState { busy: shot.is_none(), croc_busy: shot.is_none(), ..Default::default() }));
         if shot.is_none() {
             ensure_croc(setup.clone(), ctx.clone());
+        } else {
+            // screenshots skip the network check but still show the real croc version
+            setup.lock().unwrap().croc_ver = setup::croc_version().unwrap_or_default();
         }
         Self {
             tab: Tab::Dashboard,
@@ -291,20 +327,29 @@ impl App {
 
 fn ensure_croc(setup: Arc<Mutex<SetupState>>, ctx: egui::Context) {
     std::thread::spawn(move || {
+        let _ = setup::ensure_start_menu_shortcut(); // best effort: the app works without it
         if let Some(v) = setup::croc_version() {
             setup.lock().unwrap().croc_ver = v;
+        } else {
+            setup.lock().unwrap().croc = "croc isn't installed yet, downloading it…".into();
             ctx.request_repaint();
-            return;
+            let msg = match setup::update_croc() {
+                Ok(_) => String::new(),
+                Err(e) => format!("Couldn't get croc: {e}"),
+            };
+            let mut s = setup.lock().unwrap();
+            s.croc = msg;
+            s.croc_ver = setup::croc_version().unwrap_or_default();
         }
-        setup.lock().unwrap().croc = "croc isn't installed yet, downloading it…".into();
         ctx.request_repaint();
-        let msg = match setup::update_croc() {
-            Ok(_) => String::new(),
-            Err(e) => format!("Couldn't get croc: {e}"),
-        };
+        // the automatic check at launch: only looks; the Update card and the System page install
+        setup.lock().unwrap().croc_busy = true;
+        check_croc(&setup);
+        check_app(&setup);
         let mut s = setup.lock().unwrap();
-        s.croc = msg;
-        s.croc_ver = setup::croc_version().unwrap_or_default();
+        s.busy = false;
+        s.croc_busy = false;
+        drop(s);
         ctx.request_repaint();
     });
 }
@@ -673,6 +718,8 @@ impl eframe::App for App {
 
         let st = self.setup.lock().unwrap();
         let (busy, restart, update_msg, croc_msg, croc_ver) = (st.busy, st.restart, st.update.clone(), st.croc.clone(), st.croc_ver.clone());
+        let (app_avail, croc_avail, up_to_date) = (st.app_avail.clone(), st.croc_avail.clone(), st.up_to_date);
+        let croc_busy = st.croc_busy;
         drop(st);
 
         egui::Panel::left("nav")
@@ -690,8 +737,20 @@ impl eframe::App for App {
                     ui.label(egui::RichText::new("BY WHOATHATSDAK").size(11.0).strong().color(ON_ACCENT));
                 });
                 ui.add_space(26.0);
-                for (tab, icon, text, color) in [(Tab::Dashboard, "◆", "Dashboard", DASH_C), (Tab::Receive, "↓", "Receive", RECV_C), (Tab::Send, "↑", "Send", SEND_C)] {
-                    if nav_item(ui, self.tab == tab, icon, text, color).clicked() {
+                for (tab, icon, text, color) in [
+                    (Tab::Dashboard, "◆", "Dashboard", DASH_C),
+                    (Tab::Receive, "↓", "Receive", RECV_C),
+                    (Tab::Send, "↑", "Send", SEND_C),
+                    (Tab::System, "⚙", "System", MUTED),
+                ] {
+                    let r = nav_item(ui, self.tab == tab, icon, text, color);
+                    // badge when croc has an update waiting, like VODKA's System "1"
+                    if tab == Tab::System && (!croc_avail.is_empty() || !croc_msg.is_empty()) {
+                        let c = r.rect.right_center() - egui::vec2(22.0, 0.0);
+                        ui.painter().circle_filled(c, 10.0, ACCENT);
+                        ui.painter().text(c, egui::Align2::CENTER_CENTER, "1", egui::FontId::proportional(13.0), ON_ACCENT);
+                    }
+                    if r.clicked() {
                         self.tab = tab;
                     }
                 }
@@ -700,9 +759,21 @@ impl eframe::App for App {
                     let (label, right) = if restart {
                         ("Update ready".to_string(), "Restart".to_string())
                     } else {
-                        (format!("v{}", env!("CARGO_PKG_VERSION")), if busy { "Checking…".into() } else { "Update".into() })
+                        let right = if busy {
+                            "Checking…".to_string()
+                        } else if !app_avail.is_empty() {
+                            format!("Update {app_avail}")
+                        } else if up_to_date {
+                            "Up to date ✔".into()
+                        } else {
+                            "Update".into()
+                        };
+                        (format!("v{}", env!("CARGO_PKG_VERSION")), right)
                     };
-                    let up = card(ui, ACCENT, ON_ACCENT, "", &label, &right).on_hover_text("Get the newest version of this app and of croc (installs croc if it's missing)");
+                    // orange only when there's something to do, like VODKA's update card
+                    let action = restart || !app_avail.is_empty() || !up_to_date;
+                    let (fill, fg) = if action { (ACCENT, ON_ACCENT) } else { (SURFACE, TEXT) };
+                    let up = card(ui, fill, fg, "", &label, &right).on_hover_text("Check for and install the newest version of this app (croc updates are on the System page)");
                     if up.clicked() && !busy {
                         if restart {
                             if let Ok(exe) = std::env::current_exe() {
@@ -735,6 +806,7 @@ impl eframe::App for App {
                         Tab::Dashboard => ("Dashboard", "Everything at a glance: what's moving, what came in and what went out."),
                         Tab::Receive => ("Receive", "Type the code someone gave you, pick where it goes, and it downloads."),
                         Tab::Send => ("Send", "Pick a file or a folder, then share the code with whoever should get it."),
+                        Tab::System => ("System", "croc, the program doing the transfers behind the scenes, and this app's version."),
                     };
                     ui.label(egui::RichText::new(title).size(34.0).strong().color(TEXT));
                     ui.label(egui::RichText::new(sub).color(MUTED));
@@ -747,6 +819,9 @@ impl eframe::App for App {
                         }
                         let active = self.transfers.iter().filter(|t| matches!(t.prog.lock().unwrap().status, Status::Waiting | Status::Running)).count();
                         dot(ui, if active > 0 { ACCENT } else { MUTED }, &format!("{active} active transfer{}", if active == 1 { "" } else { "s" }));
+                        if !croc_avail.is_empty() && !croc_busy && self.tab != Tab::System {
+                            dot(ui, WARN, &format!("croc {croc_avail} available (see System)"));
+                        }
                         if restart {
                             dot(ui, ACCENT, "Update ready, restart to finish");
                         }
@@ -756,6 +831,7 @@ impl eframe::App for App {
                         Tab::Dashboard => self.dashboard_tab(ui, &ctx),
                         Tab::Receive => self.receive_tab(ui, &ctx),
                         Tab::Send => self.send_tab(ui, &ctx),
+                        Tab::System => self.system_tab(ui, &ctx),
                     }
                 });
             });
@@ -832,35 +908,109 @@ impl App {
             s.update = "Checking for updates…".into();
         }
         std::thread::spawn(move || {
-            let croc = setup::update_croc();
             let r = setup::update_app();
             let mut s = setup.lock().unwrap();
             s.busy = false;
-            s.croc_ver = setup::croc_version().unwrap_or_default();
-            let app_msg = match r {
+            match r {
                 Ok(Some(v)) => {
                     s.restart = true;
-                    format!("App {v} downloaded.")
-                }
-                Ok(None) => format!("App is up to date (v{}).", env!("CARGO_PKG_VERSION")),
-                Err(e) => format!("App update failed: {e}."),
-            };
-            let croc_msg = match croc {
-                Ok(Some(v)) => {
-                    s.croc.clear();
-                    format!("croc updated to {v}.")
+                    s.app_avail.clear();
+                    s.update = format!("Version {v} downloaded.");
                 }
                 Ok(None) => {
-                    s.croc.clear();
-                    "croc is up to date.".to_string()
+                    s.app_avail.clear();
+                    s.up_to_date = true;
+                    s.update = "Up to date.".into();
                 }
-                Err(e) => {
-                    s.croc = format!("Couldn't update croc: {e}");
-                    "croc update failed.".to_string()
-                }
-            };
-            s.update = format!("{app_msg} {croc_msg}");
+                Err(e) => s.update = format!("Update failed: {e}."),
+            }
             c.request_repaint();
+        });
+    }
+
+    /// System page: install the newest croc, or just look when `install` is false.
+    fn start_croc(&self, ctx: &egui::Context, install: bool) {
+        let (setup, c) = (self.setup.clone(), ctx.clone());
+        {
+            let mut s = setup.lock().unwrap();
+            s.croc_busy = true;
+            s.croc_status = if install { "Downloading croc…".into() } else { "Checking for croc updates…".into() };
+        }
+        std::thread::spawn(move || {
+            if install {
+                let r = setup::update_croc();
+                let mut s = setup.lock().unwrap();
+                s.croc_ver = setup::croc_version().unwrap_or_default();
+                match r {
+                    Ok(v) => {
+                        s.croc.clear();
+                        s.croc_avail.clear();
+                        s.croc_status = v.map(|v| format!("croc updated to {v}.")).unwrap_or_else(|| "croc is up to date.".into());
+                    }
+                    Err(e) => s.croc_status = format!("Couldn't update croc: {e}"),
+                }
+            } else {
+                check_croc(&setup);
+            }
+            setup.lock().unwrap().croc_busy = false;
+            c.request_repaint();
+        });
+    }
+
+    fn system_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let s = self.setup.lock().unwrap();
+        let (ver, avail, busy, status, problem) = (s.croc_ver.clone(), s.croc_avail.clone(), s.croc_busy, s.croc_status.clone(), s.croc.clone());
+        let (app_msg, app_busy) = (s.update.clone(), s.busy);
+        drop(s);
+
+        section(ui, "croc");
+        egui::Frame::group(ui.style()).inner_margin(12.0).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            egui::Grid::new("croc_info").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+                ui.weak("Installed");
+                ui.label(if !ver.is_empty() { format!("v{}", ver.trim_start_matches('v')) } else if busy { "checking…".into() } else { "not installed".into() });
+                ui.end_row();
+                ui.weak("Latest");
+                ui.label(if !avail.is_empty() { avail.clone() } else if status.contains("up to date") { "same as installed".into() } else { "not checked yet".into() });
+                ui.end_row();
+                ui.weak("Location");
+                ui.label(egui::RichText::new(setup::croc_path().display().to_string()).monospace());
+                ui.end_row();
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if busy {
+                    ui.spinner();
+                } else if !avail.is_empty() || ver.is_empty() {
+                    let text = if ver.is_empty() { "↓  Install croc".to_string() } else { format!("↓  Update croc to {avail}") };
+                    if ui.add(egui::Button::new(egui::RichText::new(text).strong().color(ON_ACCENT)).fill(ACCENT)).clicked() {
+                        self.start_croc(ctx, true);
+                    }
+                } else if ui.button("⟳ Check for croc updates").clicked() {
+                    self.start_croc(ctx, false);
+                }
+                let color = if status.starts_with("Couldn't") { BAD } else if avail.is_empty() { GOOD } else { WARN };
+                ui.label(egui::RichText::new(if problem.is_empty() { status } else { problem }).color(color));
+            });
+            ui.add_space(4.0);
+            ui.weak("Updates come straight from croc's official GitHub releases and are only installed when their SHA-256 checksum matches. Finish running transfers first: croc can't be replaced while it's in use.");
+        });
+
+        section(ui, "Croc Transfer");
+        egui::Frame::group(ui.style()).inner_margin(12.0).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            egui::Grid::new("app_info").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+                ui.weak("Version");
+                ui.label(format!("v{}", env!("CARGO_PKG_VERSION")));
+                ui.end_row();
+                ui.weak("Updates");
+                ui.label(if app_busy { "Checking…".into() } else if app_msg.is_empty() { "not checked yet".into() } else { app_msg });
+                ui.end_row();
+            });
+            ui.add_space(6.0);
+            if ui.button("🔗 Open the project on GitHub").clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(format!("https://github.com/{}", setup::REPO)));
+            }
         });
     }
 
